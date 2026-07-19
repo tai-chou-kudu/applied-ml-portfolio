@@ -1,0 +1,221 @@
+---
+title: "Heterogeneous Price Elasticity via Double Machine Learning"
+author: "Tai Chou-Kudu"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    geometry: margin=1in
+    fontsize: 11pt
+execute:
+  echo: true
+  warning: false
+jupyter: python3
+---
+
+## Overview
+
+A 10% price increase doesn't cost you the same fraction of
+sales everywhere. This analysis estimates how price elasticity
+varies across customer demographics using causal machine
+learning on observational retail scanner data, specifically
+orange juice sales across roughly 100 stores.
+
+The tricky part is confounding. Stores set prices based on local
+competition, demographics, and brand strategy, and all of that
+also affects sales volume. A naive regression ends up conflating
+the pricing decision itself with its effect. Double Machine
+Learning handles this by residualizing both the treatment
+(log-price) and the outcome (log-sales) against confounders
+before estimating the causal relationship.
+
+```{python}
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.linear_model import LassoCV
+from econml.dml import LinearDML, CausalForestDML
+
+np.random.seed(42)
+
+oj_url = (
+    "https://raw.githubusercontent.com/"
+    "py-why/EconML/refs/heads/data/"
+    "datasets/OrangeJuice/oj_large.csv"
+)
+df = pd.read_csv(oj_url)
+df["logprice"] = np.log(df["price"])
+
+brand_dummies = pd.get_dummies(
+    df["brand"], prefix="brand", drop_first=True
+)
+df = pd.concat([df, brand_dummies], axis=1)
+
+confounders = [
+    "feat", "AGE60", "EDUC", "ETHNIC",
+    "HHLARGE", "WORKWOM", "HVAL150",
+    "SSTRDIST", "SSTRVOL",
+    "CPDIST5", "CPWVOL5"
+] + [c for c in df.columns if c.startswith("brand_")]
+
+Y = df["logmove"].values
+T = df["logprice"].values
+X = df[["INCOME"]].values
+W = df[confounders].values
+
+print(f"{len(Y)} observations, "
+      f"{len(confounders)} confounders")
+```
+
+## Overlap Check
+
+Before estimating causal effects, I want to check positivity:
+the confounders shouldn't be able to deterministically predict
+treatment. If the treatment-model R² is too high, above roughly
+0.95, that means some observations have near-certain prices
+given their covariates, which makes counterfactual estimation
+shaky.
+
+```{python}
+from sklearn.model_selection import cross_val_predict
+
+T_hat = cross_val_predict(
+    LassoCV(cv=5, random_state=42), W, T, cv=5
+)
+r2 = (
+    1 - np.sum((T - T_hat)**2)
+    / np.sum((T - T.mean())**2)
+)
+print(f"Treatment-model R² = {r2:.3f}")
+```
+
+R² around 0.6 means there's still a lot of residual variation
+in prices even after conditioning on observables, which is a
+good sign for overlap going into DML.
+
+## LinearDML: Parametric Effect Modification
+
+LinearDML assumes the treatment effect varies linearly with the
+effect modifier, income in this case. It's fast and easy to
+interpret, so it's a reasonable first pass before trying anything
+more flexible.
+
+```{python}
+ldml = LinearDML(
+    model_y=LassoCV(cv=5, random_state=42),
+    model_t=LassoCV(cv=5, random_state=42),
+    random_state=42, cv=5
+)
+ldml.fit(Y, T, X=X, W=W)
+
+print(f"Average elasticity (ATE): "
+      f"{ldml.ate(X=X):.3f}")
+```
+
+```{python}
+income_grid = np.linspace(
+    X.min(), X.max(), 100
+).reshape(-1, 1)
+cate_l = ldml.effect(income_grid)
+ci_l = ldml.effect_interval(
+    income_grid, alpha=0.05
+)
+
+fig, ax = plt.subplots(figsize=(7, 4.5))
+ax.plot(
+    income_grid, cate_l,
+    color="#2c7fb8", linewidth=2,
+    label="Estimated elasticity"
+)
+ax.fill_between(
+    income_grid.ravel(),
+    ci_l[0].ravel(), ci_l[1].ravel(),
+    alpha=0.2, color="#2c7fb8", label="95% CI"
+)
+ax.axhline(0, color="gray", lw=0.7, ls="--")
+ax.set_xlabel("Income Level")
+ax.set_ylabel("Price Elasticity")
+ax.set_title(
+    "LinearDML: Price Sensitivity "
+    "Decreases with Income"
+)
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+The linear assumption gives a clean downward slope:
+lower-income areas are more price-sensitive. That tracks with
+intuition. Households with tighter budgets tend to substitute
+more aggressively when prices go up.
+
+## CausalForestDML: Nonparametric Heterogeneity
+
+The causal forest drops the linearity assumption. If the
+income-elasticity relationship has kinks or plateaus in it, this
+should pick them up where the linear model can't.
+
+```{python}
+cfdml = CausalForestDML(
+    model_y=LassoCV(cv=5, random_state=42),
+    model_t=LassoCV(cv=5, random_state=42),
+    n_estimators=200, random_state=42, cv=5
+)
+cfdml.fit(Y, T, X=X, W=W)
+
+print(f"Average elasticity (ATE): "
+      f"{cfdml.ate(X=X):.3f}")
+```
+
+```{python}
+cate_f = cfdml.effect(income_grid)
+ci_f = cfdml.effect_interval(
+    income_grid, alpha=0.05
+)
+
+fig, ax = plt.subplots(figsize=(7, 4.5))
+ax.plot(
+    income_grid, cate_f,
+    color="#d95f02", linewidth=2,
+    label="Estimated elasticity"
+)
+ax.fill_between(
+    income_grid.ravel(),
+    ci_f[0].ravel(), ci_f[1].ravel(),
+    alpha=0.2, color="#d95f02", label="95% CI"
+)
+ax.axhline(0, color="gray", lw=0.7, ls="--")
+ax.set_xlabel("Income Level")
+ax.set_ylabel("Price Elasticity")
+ax.set_title(
+    "CausalForestDML: Elasticity "
+    "Flattens at Higher Incomes"
+)
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+Both models point the same direction on average: lower-income
+areas are more price-sensitive, and elasticity gets less negative
+as income rises. But I want to be honest about what the forest
+curve actually shows, it's noisier and less monotonic than the
+linear fit, bouncing around rather than tracing a clean downward
+line. With only one effect modifier and a moderate number of
+trees, some of that is probably just estimation variance rather
+than genuine structure in the data. I wouldn't read too much
+into the specific wiggles without more data or a wider
+confidence band check.
+
+## Takeaway
+
+Both models agree on the average direction: lower-income
+customers respond more strongly to price changes. The ATEs land
+close together too, around -2.6 for both models, which is
+reassuring since it means the added flexibility of the causal
+forest isn't just picking up noise in the average effect, even
+if the shape of the CATE curve is less trustworthy in detail.
+For an actual pricing decision, I'd lean on the linear model's
+smoother trend for the headline story (lower income segments are
+more price-sensitive) and treat the forest's finer-grained curve
+as a place to dig deeper with more data before acting on it.
